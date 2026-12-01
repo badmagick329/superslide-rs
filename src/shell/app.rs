@@ -21,14 +21,16 @@ use crate::browse::domain::{Direction, ImageList, Order, Resume, SortMode, Trave
 use crate::browse::infrastructure::{Found, Open, Scan, ScanEvent};
 use crate::browse::presentation::{self as browse, describe};
 use crate::clipboard::infrastructure::{ClipboardThread, Done, Loading, Request};
-use crate::clipboard::presentation::{self as clipboard, Paths};
+use crate::clipboard::presentation::{self as clipboard, Copied};
 use crate::file_actions::domain::{Action, Batch, Deletion, Failure, Transfer};
 use crate::file_actions::infrastructure::{FileActions, deletion};
 use crate::file_actions::presentation as file_actions;
 use crate::help::domain::{Binding, Help};
 use crate::help::presentation as help;
 use crate::image_file::domain::{Format, Orientation};
-use crate::info_overlay::domain::{Details, FileFacts, InfoOverlay, Listed, Pixels, Subject};
+use crate::info_overlay::domain::{
+    Details, FileFacts, Frame, InfoOverlay, Listed, Pixels, Subject,
+};
 use crate::info_overlay::infrastructure::local_time;
 use crate::info_overlay::presentation as info_overlay;
 use crate::load::domain::preload::{PreloadCache, preload_window};
@@ -142,21 +144,12 @@ impl Playing {
     }
 
     /// Which frame is on screen, for the info overlay.
-    fn position(&self) -> FramePosition {
-        FramePosition {
-            index: self.playback.index().unwrap_or(0),
+    fn position(&self) -> Frame {
+        Frame {
+            number: self.playback.index().unwrap_or(0) + 1,
             count: self.playback.count(),
         }
     }
-}
-
-/// The frame of the animation on screen.
-#[derive(Clone, Copy)]
-struct FramePosition {
-    /// From 0.
-    index: usize,
-    /// Frames per loop, once the first loop has been decoded.
-    count: Option<usize>,
 }
 
 /// What is on screen. It changes only once the current image is ready, so an image change never
@@ -1261,7 +1254,7 @@ impl Shown {
             let of = position.count.map(|count| format!(" of {count}"));
             eprintln!(
                 "superslide: frame {}{} written at {:.1} ms in {:.2} ms",
-                position.index + 1,
+                position.number,
                 of.unwrap_or_default(),
                 at.as_secs_f64() * 1000.0,
                 took.as_secs_f64() * 1000.0,
@@ -1290,7 +1283,7 @@ impl Shown {
     }
 
     /// The frame on screen while an animation plays; the info overlay's frame line reads it.
-    fn frame_position(&self) -> Option<FramePosition> {
+    fn frame_position(&self) -> Option<Frame> {
         match &self.showing {
             Showing::Image {
                 playing: Some(playing),
@@ -1508,8 +1501,8 @@ impl Shown {
     }
 
     /// Ctrl+C: the image on screen, turned as shown, onto the clipboard. An error card's file is
-    /// tried again, so its notice says why it cannot be copied. While any image is marked, the
-    /// marked files instead, as they are on disk.
+    /// tried again, so its notice says why it cannot be copied. An animation goes as its file,
+    /// and while any image is marked, the marked files go instead, as they are on disk.
     fn copy(&mut self) {
         let now = Instant::now();
         let marked = self.marked();
@@ -1517,7 +1510,10 @@ impl Shown {
             let text = format!("Copying {}…", file_actions::images(marked.len()));
             self.notices.notify_as(CLIPBOARD_NOTICE, text, now);
             self.window.request_redraw();
-            return self.clipboard.request(Request::CopyFiles(marked));
+            return self.clipboard.request(Request::CopyFiles {
+                paths: marked,
+                marked: true,
+            });
         }
         let (path, turns) = match &self.showing {
             Showing::Nothing => return,
@@ -1532,6 +1528,18 @@ impl Shown {
             Showing::Image { path: None, .. } => {
                 self.notices.notify(NOT_A_FILE, now);
                 return self.window.request_redraw();
+            }
+            // Pixels would be one frame; as a file it pastes whole. Setting a file list is
+            // instant, so no `Copying…` notice comes first.
+            Showing::Image {
+                path: Some(path),
+                playing: Some(_),
+                ..
+            } => {
+                return self.clipboard.request(Request::CopyFiles {
+                    paths: vec![path.clone()],
+                    marked: false,
+                });
             }
             Showing::Image {
                 path: Some(path),
@@ -1580,13 +1588,30 @@ impl Shown {
                 return self.notices.notify_as(CLIPBOARD_NOTICE, text, now);
             }
             // Copied, so their marks have done their job, as after a move.
-            Done::CopiedFiles { paths, result } => {
+            Done::CopiedFiles {
+                paths,
+                marked,
+                result,
+            } => {
                 if result.is_ok()
                     && let Some(images) = &mut self.images
                 {
                     paths.iter().for_each(|path| images.unmark(path));
                 }
-                let text = clipboard::copied_files(&file_actions::images(paths.len()), &result);
+                let text = match (marked, paths.as_slice()) {
+                    (false, [path]) => clipboard::copied_files(
+                        &Copied::One {
+                            file_name: &file_name(path),
+                        },
+                        &result,
+                    ),
+                    (_, paths) => clipboard::copied_files(
+                        &Copied::Several {
+                            images: &file_actions::images(paths.len()),
+                        },
+                        &result,
+                    ),
+                };
                 return self.notices.notify_as(CLIPBOARD_NOTICE, text, now);
             }
             // Marks clear as after a file copy. With none marked, the one path is not marked,
@@ -1599,13 +1624,13 @@ impl Shown {
                 }
                 let text = match paths.as_slice() {
                     [path] => clipboard::copied_paths(
-                        &Paths::One {
+                        &Copied::One {
                             file_name: &file_name(path),
                         },
                         &result,
                     ),
                     paths => clipboard::copied_paths(
-                        &Paths::Several {
+                        &Copied::Several {
                             images: &file_actions::images(paths.len()),
                         },
                         &result,
@@ -1668,7 +1693,11 @@ impl Shown {
                 listed: self.listed(path),
             }),
         };
-        Some(Details { subject, pixels })
+        Some(Details {
+            subject,
+            pixels,
+            frame: self.frame_position(),
+        })
     }
 
     fn listed(&self, path: &Path) -> Option<Listed> {

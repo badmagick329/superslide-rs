@@ -1,7 +1,7 @@
 //! Ctrl+C and Ctrl+V on a thread of their own, through `arboard`. A copy re-decodes the file at
 //! full size and arboard encodes it as PNG as well as a bitmap, which takes seconds for a large
-//! photo; the event loop must not wait for that. A copy of the marked images puts their paths
-//! on the clipboard instead, as Explorer's Ctrl+C does. Ctrl+Shift+C puts paths on it as text,
+//! photo; the event loop must not wait for that. A copy of the marked images, or of an
+//! animation, puts the files on the clipboard instead, as Explorer's Ctrl+C does. Ctrl+Shift+C puts paths on it as text,
 //! which is instant but runs here too, so it lands in order with the copies before it.
 
 use std::path::{Path, PathBuf};
@@ -34,8 +34,12 @@ pub enum Request {
         turns: u8,
     },
     /// The files themselves (`CF_HDROP`), not pixels: one clipboard image cannot hold several,
-    /// and Discord, Explorer and chat apps paste a file list as one file each.
-    CopyFiles(Vec<PathBuf>),
+    /// and Discord, Explorer and chat apps paste a file list as one file each, an animation
+    /// whole rather than one frame. `marked` comes back in `Done` to word the notice.
+    CopyFiles {
+        paths: Vec<PathBuf>,
+        marked: bool,
+    },
     /// The paths as text, one per line.
     CopyPaths(Vec<PathBuf>),
     Paste,
@@ -48,6 +52,7 @@ pub enum Done {
     },
     CopiedFiles {
         paths: Vec<PathBuf>,
+        marked: bool,
         result: Result<(), CopyFailure>,
     },
     CopiedPaths {
@@ -79,11 +84,15 @@ impl ClipboardThread {
                             let result = copy(&loading, &path, turns);
                             Done::Copied { path, result }
                         }
-                        Request::CopyFiles(paths) => {
+                        Request::CopyFiles { paths, marked } => {
                             let result = Clipboard::new()
                                 .and_then(|mut clipboard| clipboard.set().file_list(&paths))
                                 .map_err(|e| CopyFailure::Clipboard(e.to_string()));
-                            Done::CopiedFiles { paths, result }
+                            Done::CopiedFiles {
+                                paths,
+                                marked,
+                                result,
+                            }
                         }
                         Request::CopyPaths(paths) => {
                             let result = Clipboard::new()

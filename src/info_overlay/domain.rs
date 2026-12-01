@@ -30,6 +30,18 @@ impl InfoOverlay {
 pub struct Details {
     pub subject: Subject,
     pub pixels: Option<Pixels>,
+    /// Set only while an animation is on screen.
+    pub frame: Option<Frame>,
+}
+
+/// The frame of the animation on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Frame {
+    /// From 1.
+    pub number: usize,
+    /// Frames per loop; `None` until the first loop has been decoded, since a GIF does not
+    /// state its frame count.
+    pub count: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -117,6 +129,12 @@ pub fn lines(mode: InfoOverlay, details: &Details) -> Vec<String> {
             size += &format!(", downscaled to {}", dimensions(pixels.displayed));
         }
         lines.push(size);
+    }
+    if let Some(frame) = details.frame {
+        lines.push(match frame.count {
+            Some(count) => format!("Frame {} of {count}", frame.number),
+            None => format!("Frame {}", frame.number),
+        });
     }
     // The clipboard image and the stand-in show only their size: they have no file, no list
     // position, and nothing else of theirs is worth reading.
@@ -236,6 +254,7 @@ mod tests {
                 scale: 1080.0 / 5461.0,
                 nearest: false,
             }),
+            frame: None,
         };
         assert_eq!(
             lines(InfoOverlay::Full, &details),
@@ -267,6 +286,7 @@ mod tests {
                 scale: 16.0,
                 nearest: true,
             }),
+            frame: None,
         };
         let lines = lines(InfoOverlay::Full, &details);
         assert_eq!(lines[2..4], ["64 × 48", "700 bytes"]);
@@ -279,6 +299,7 @@ mod tests {
         let details = Details {
             subject: file(Some(listed())),
             pixels: None,
+            frame: None,
         };
         let lines = lines(InfoOverlay::Full, &details);
         assert_eq!(lines[1], "7 / 30");
@@ -295,6 +316,7 @@ mod tests {
         let details = Details {
             subject: file(None),
             pixels: None,
+            frame: None,
         };
         assert_eq!(
             lines(InfoOverlay::Full, &details),
@@ -312,10 +334,63 @@ mod tests {
                 scale: 0.5,
                 nearest: true,
             }),
+            frame: None,
         };
         assert_eq!(
             lines(InfoOverlay::Full, &details),
             ["Clipboard image", "1920 × 1080"]
+        );
+    }
+
+    fn animation(frame: Frame) -> Details {
+        Details {
+            subject: file(Some(listed())),
+            pixels: Some(Pixels {
+                original: [480, 270],
+                displayed: [480, 270],
+                scale: 2.0,
+                nearest: false,
+            }),
+            frame: Some(frame),
+        }
+    }
+
+    #[test]
+    fn an_animation_counts_its_frames_once_the_first_loop_is_known() {
+        let known = animation(Frame {
+            number: 12,
+            count: Some(48),
+        });
+        let lines = lines(InfoOverlay::Full, &known);
+        assert_eq!(lines[1..4], ["7 / 30", "480 × 270", "Frame 12 of 48"]);
+        assert_eq!(lines[4], "18.7 MB");
+    }
+
+    #[test]
+    fn an_animation_in_its_first_loop_gives_only_the_frame_number() {
+        let first_loop = animation(Frame {
+            number: 12,
+            count: None,
+        });
+        assert_eq!(lines(InfoOverlay::Full, &first_loop)[3], "Frame 12");
+    }
+
+    #[test]
+    fn only_full_mode_shows_the_frame_and_a_still_has_none() {
+        let playing = animation(Frame {
+            number: 3,
+            count: Some(8),
+        });
+        assert_eq!(lines(InfoOverlay::FileName, &playing), ["001.jpg"]);
+        assert!(lines(InfoOverlay::Hidden, &playing).is_empty());
+        let still = Details {
+            frame: None,
+            ..playing
+        };
+        assert!(
+            lines(InfoOverlay::Full, &still)
+                .iter()
+                .all(|line| !line.starts_with("Frame"))
         );
     }
 
