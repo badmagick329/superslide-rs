@@ -2,6 +2,8 @@
 
 A fast, keyboard-driven image viewer for Windows. Open a folder, then page through it with Space.
 
+It opens JPEG, PNG, TGA, BMP, GIF and WebP files. Animated GIFs and WebPs play, looping until you move on.
+
 ## Download
 
 Get `superslide.exe` from [Releases](../../releases/latest). It's portable.
@@ -36,6 +38,8 @@ Open images by dragging a file or folder onto the window, or press **O**. Next t
 | ? | List every key, with the version you run; / filters the list |
 
 Prefer Vim keys? Set **Keymap** to **Vim** in the preferences: j / k page, H J K L pan, `5j`, `gg` / `G`, `dd`, and Esc never quits. `Y` copies the image's full path, like Ctrl+Shift+C. `m` marks images, and then `dd`, `x` (move), `c` (copy), `y` and `Y` act on all of them; `y` copies them as files, ready to paste into Discord or a folder, and `Y` copies their paths, one per line.
+
+Ctrl+C on an animation copies the file itself, so a chat app pastes the whole animation.
 
 The order you pick sticks: every folder you open after it uses the same order, so D then V shows each one newest first.
 
