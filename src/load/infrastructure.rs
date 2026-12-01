@@ -19,6 +19,7 @@ use crate::load::infrastructure::frames::Frames;
 
 pub mod frames;
 pub mod playback;
+mod webp_frames;
 pub mod workers;
 
 /// Decodes the image at `path`, downscaling it if a side exceeds `max_dim` (the GPU's texture

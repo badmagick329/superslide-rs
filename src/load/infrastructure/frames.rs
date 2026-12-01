@@ -1,6 +1,7 @@
 //! The frames of a GIF or WebP, decoded in order from the file's bytes, each composited to the full
 //! canvas. A decode worker takes the first frame for the preload cache; playback takes every frame
-//! from bytes it holds in memory, so both decode the same way.
+//! of a GIF from bytes it holds in memory, so both decode the same way. An animated WebP plays
+//! through `webp_frames` instead, which decodes its frames in parallel and matches these.
 
 use std::io::Cursor;
 use std::time::Duration;
@@ -160,7 +161,7 @@ fn open_webp<'a, D: AsRef<[u8]> + 'a>(data: D) -> Result<Opened<'a>, DecodeError
 }
 
 /// Checked before any frame is decoded: the frames are allocated at this size.
-fn checked_canvas((width, height): (u32, u32)) -> Result<[u32; 2], DecodeError> {
+pub(super) fn checked_canvas((width, height): (u32, u32)) -> Result<[u32; 2], DecodeError> {
     if width == 0 || height == 0 {
         return Err(DecodeError::damaged("the image has no pixels"));
     }

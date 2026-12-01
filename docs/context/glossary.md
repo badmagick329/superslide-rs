@@ -5,7 +5,7 @@ The project's ubiquitous language, one row per concept; the index's *Language* s
 | Term | Meaning | Avoid | In code |
 | --- | --- | --- | --- |
 | Advance limit | The shortest interval between image changes while a key that moves through the image list is held: Space or Backspace, or Vim's j, k, Ctrl+D or Ctrl+U. | fast-forward, fast-back | `AdvanceLimit` |
-| Animation | A GIF or WebP image with more than one frame; a one-frame GIF or WebP is a still image. | moving image | `Decoded::animated`, `Cached::animated`; frames come from `load::infrastructure::frames::Frames` |
+| Animation | A GIF or WebP image with more than one frame; a one-frame GIF or WebP is a still image. | moving image | `Decoded::animated`, `Cached::animated`; frames come from `load::infrastructure::frames::Frames`, or `load::infrastructure::webp_frames` while an animated WebP plays |
 | Chosen order | The order last set with a sort key (N, D, Z, S, V or G); every open takes it, a shuffle shuffled anew. Kept in the session. | default sort, last sort | `Shown::chosen_order`; applied by `Open::order` |
 | Clipboard image | An image pasted with Ctrl+V, shown in place of the current image but outside the image list; file actions, marks, Ctrl+C and Ctrl+Shift+C are disabled on it. | pasted image | `Showing::Image` with no path while `Shown::pasted` is set |
 | Count | Digits typed before a Vim key to say how many or which: `5j` moves five images, `5G` goes to the fifth. | prefix, number argument | `vim::Vim::count` |
@@ -24,7 +24,8 @@ The project's ubiquitous language, one row per concept; the index's *Language* s
 | Notice | A short text shown over the image that fades after a few seconds, for errors, progress and confirmations. | toast, popup | |
 | Pan | Moving a zoomed image within the window by drag or arrow keys. | scroll | |
 | Pending keys | A count or the first key of a two-key Vim binding, shown in the bottom-right corner until the binding completes or Esc clears it. | | `Keys::pending` |
-| Playback | Showing an animation's frames in turn, each for its delay, looping forever, while it is on screen, paused while the window is minimised; its frames are decoded on a playback thread of their own. | | `load::infrastructure::playback::Playback`; its rules are `load::domain::animation`; the app's side is `Playing` in `shell::app` |
+| Playback | Showing an animation's frames in turn, each for its delay, looping forever, while it is on screen, paused while the window is minimised; its frames are decoded on a playback thread of their own, with playback helpers for an animated WebP. | | `load::infrastructure::playback::Playback`; its rules are `load::domain::animation`; the app's side is `Playing` in `shell::app` |
+| Playback helpers | Threads a playback thread owns while an animated WebP plays, each decoding one frame at a time so several decode at once; the playback thread composites their frames in order. GIFs decode on the playback thread alone. | decode pool | `load::infrastructure::webp_frames::with_helpers`, `helper_count` |
 | Playback texture | The one GPU texture, the canvas size, that an animation's frames from the second on are written into while it plays; the preload cache keeps only the first frame. | | `render::FrameTexture`, written by `Renderer::write_frame` |
 | Preferences | The owner's persisted options, kept in `superslide-prefs.toml` beside the executable, and the screen opened with P (Vim: `:`) that edits them. | settings, config, options | `prefs` slice; the options are `Preferences`, the file `TomlFile<Preferences>`, the open screen `Screen` |
 | Preload cache | Decoded images held on the GPU under a memory budget so navigation shows them without waiting. | | `PreloadCache` |

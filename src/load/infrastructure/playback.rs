@@ -1,6 +1,8 @@
 //! The playback thread: one per animation on screen, decoding its frames in order into a short
 //! queue the main thread takes them from when each is due. The decode workers are left to the
 //! preload window, since a long animation would otherwise hold a worker for as long as it shows.
+//! An animated WebP's frames are decoded on helper threads the playback thread owns
+//! (`webp_frames`), since one thread decodes a large one too slowly to keep up.
 
 use std::collections::VecDeque;
 use std::panic::{self, AssertUnwindSafe};
@@ -12,6 +14,7 @@ use std::time::Instant;
 use crate::image_file::domain::Format;
 use crate::load::domain::animation::{FirstLoop, FrameClock, KEEP_BYTES};
 use crate::load::infrastructure::frames::{Frame, Frames};
+use crate::load::infrastructure::webp_frames::{self, AnimatedWebp, helper_count};
 
 /// Frames decoded ahead of the one on screen: enough to ride out one slow frame without holding
 /// many full-canvas frames in RAM.
@@ -20,8 +23,8 @@ const QUEUE_DEPTH: usize = 3;
 /// The main thread's end of one animation's playback. Nothing here blocks: the main thread asks
 /// [`Playback::next_due`] when to come back, takes the frame then with [`Playback::take_due`],
 /// and is woken through `wake` when a frame lands while none was waiting. Dropping it stops the
-/// thread promptly, even while the thread waits on a full queue; a frame decode already running
-/// finishes first.
+/// thread and any helpers promptly, even while the thread waits on a full queue; a frame decode
+/// already running finishes first. The thread drops `wake` only after its helpers have ended.
 pub struct Playback {
     shared: Arc<Shared>,
     clock: FrameClock,
@@ -187,8 +190,30 @@ fn play(shared: &Shared, path: &Path, max_dim: u32, keep_bytes: u64, wake: &impl
         return;
     };
 
+    // Opening reads untrusted chunk headers through a third-party decoder, caught as decoding is.
+    let webp = match format {
+        Format::Webp => panic::catch_unwind(|| AnimatedWebp::open(&data))
+            .ok()
+            .flatten(),
+        _ => None,
+    };
+    match webp {
+        Some(webp) => webp_frames::with_helpers(&webp, max_dim, helper_count(), |parallel| {
+            play_loops(shared, keep_bytes, wake, || parallel.pass());
+        }),
+        None => play_loops(shared, keep_bytes, wake, || frames(&data, format, max_dim)),
+    }
+}
+
+/// Plays the loops `frames` gives, one call per loop, each from frame 1: the first loop to its
+/// end, then the kept loop from RAM or each loop decoded again. Returns when the handle is
+/// dropped, or at once when there is nothing more to show.
+fn play_loops<I>(shared: &Shared, keep_bytes: u64, wake: &impl Fn(), mut frames: impl FnMut() -> I)
+where
+    I: Iterator<Item = Frame>,
+{
     let mut first = FirstLoop::new(keep_bytes);
-    for (index, frame) in frames(&data, format, max_dim).enumerate() {
+    for (index, frame) in frames().enumerate() {
         let frame = Arc::new(frame);
         first.decoded(frame.clone(), frame.pixels.len() as u64);
         if !shared.push(index, frame, wake) {
@@ -214,7 +239,7 @@ fn play(shared: &Shared, path: &Path, max_dim: u32, keep_bytes: u64, wake: &impl
             // The bytes and decoder are the same each pass, so damage ends every loop where it
             // ended the first.
             let mut decoded = 0;
-            for (index, frame) in frames(&data, format, max_dim).enumerate() {
+            for (index, frame) in frames().enumerate() {
                 decoded += 1;
                 if !shared.push(index, Arc::new(frame), wake) {
                     return;
@@ -283,8 +308,13 @@ mod tests {
     /// Plays `data` as a GIF file, with the loop kept in RAM, as these tiny ones are by default,
     /// or with nothing kept, so every loop is decoded again.
     fn play(data: &[u8], streamed: bool) -> Played {
+        play_file(data, "animation.gif", streamed)
+    }
+
+    /// As [`play`], for a file named `name`, whose extension gives the format.
+    fn play_file(data: &[u8], name: &str, streamed: bool) -> Played {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("animation.gif");
+        let path = dir.path().join(name);
         std::fs::write(&path, data).unwrap();
         let (sender, wakes) = mpsc::channel();
         let wake = move || {
@@ -447,6 +477,70 @@ mod tests {
         }
     }
 
+    fn fixture(name: &str) -> Vec<u8> {
+        std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(name),
+        )
+        .unwrap()
+    }
+
+    /// `data`'s frames as the decode workers' sequential `Frames` gives them.
+    fn sequential(data: &[u8], format: Format) -> Vec<(Vec<u8>, Duration)> {
+        Frames::open(data, format, 16384)
+            .unwrap()
+            .map_while(Result::ok)
+            .map(|frame| (frame.pixels, frame.delay))
+            .collect()
+    }
+
+    #[test]
+    fn an_animated_webp_plays_its_frames_from_the_helpers_kept_or_streamed() {
+        // Four lossy frames with alpha, of different rectangles.
+        let data = fixture("animated-lossy-alpha.webp");
+        let expected = sequential(&data, Format::Webp);
+        assert_eq!(expected.len(), 4);
+        for streamed in [false, true] {
+            let mut played = play_file(&data, "animation.webp", streamed);
+            let frames = played.loops(3, 4);
+            assert_eq!(played.playback.count(), Some(4), "streamed: {streamed}");
+            for (n, frame) in frames.iter().enumerate() {
+                let (pixels, delay) = &expected[n % 4];
+                assert!(frame.pixels == *pixels, "frame {n}, streamed: {streamed}");
+                assert_eq!(frame.delay, *delay, "frame {n}, streamed: {streamed}");
+                let replayed = Arc::ptr_eq(frame, &frames[n % 4]);
+                assert_eq!(
+                    replayed,
+                    !streamed || n < 4,
+                    "frame {n}, streamed: {streamed}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn damage_in_an_animated_webp_loops_the_frames_before_it() {
+        let mut data = fixture("animated.webp");
+        // The third frame's VP8L signature byte: the last 15-byte bitstream's first byte.
+        let at = data.len() - 15 - 1;
+        assert_eq!(data[at], 0x2F);
+        data[at] = 0;
+        let expected = sequential(&data, Format::Webp);
+        assert_eq!(expected.len(), 2);
+        for streamed in [false, true] {
+            let mut played = play_file(&data, "animation.webp", streamed);
+            let frames = played.loops(3, 2);
+            assert_eq!(played.playback.count(), Some(2), "streamed: {streamed}");
+            for (n, frame) in frames.iter().enumerate() {
+                assert!(
+                    frame.pixels == expected[n % 2].0,
+                    "frame {n}, streamed: {streamed}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_file_deleted_while_it_plays_keeps_playing() {
         let mut played = play(&gif(), true);
@@ -465,7 +559,18 @@ mod tests {
 
     #[test]
     fn dropping_the_handle_with_a_full_queue_ends_the_thread_promptly() {
-        let played = play(&gif(), false);
+        assert_dropping_ends_promptly(play(&gif(), false));
+    }
+
+    #[test]
+    fn dropping_the_handle_ends_an_animated_webps_helpers_promptly() {
+        // Streamed, so the helpers are still decoding loops when the handle goes.
+        let data = fixture("animated-lossy-alpha.webp");
+        assert_dropping_ends_promptly(play_file(&data, "animation.webp", true));
+    }
+
+    /// The thread, and any helpers it joins before it ends, stop within 100 ms of the drop.
+    fn assert_dropping_ends_promptly(played: Played) {
         played
             .wakes
             .recv_timeout(Duration::from_secs(10))
@@ -477,7 +582,8 @@ mod tests {
         } = played;
         let dropped = Instant::now();
         drop(playback);
-        // The thread owns the wake closure, so the channel disconnects when the thread ends.
+        // The thread owns the wake closure, so the channel disconnects when the thread ends,
+        // which is after its helpers have.
         loop {
             match wakes.recv_timeout(Duration::from_millis(100)) {
                 Ok(()) => {}
