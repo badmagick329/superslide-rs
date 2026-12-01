@@ -1,0 +1,442 @@
+//! The playback thread: one per animation on screen, decoding its frames in order into a short
+//! queue the main thread takes them from when each is due. The decode workers are left to the
+//! preload window, since a long animation would otherwise hold a worker for as long as it shows.
+
+use std::collections::VecDeque;
+use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
+use std::time::Instant;
+
+use crate::image_file::domain::Format;
+use crate::load::domain::animation::{FirstLoop, FrameClock, KEEP_BYTES};
+use crate::load::infrastructure::frames::{Frame, Frames};
+
+/// Frames decoded ahead of the one on screen: enough to ride out one slow frame without holding
+/// many full-canvas frames in RAM.
+const QUEUE_DEPTH: usize = 3;
+
+/// The main thread's end of one animation's playback. Nothing here blocks: the main thread asks
+/// [`Playback::next_due`] when to come back, takes the frame then with [`Playback::take_due`],
+/// and is woken through `wake` when a frame lands while none was waiting. Dropping it stops the
+/// thread promptly, even while the thread waits on a full queue; a frame decode already running
+/// finishes first.
+pub struct Playback {
+    shared: Arc<Shared>,
+    clock: FrameClock,
+    /// Position in the loop, from 0, of the frame last taken.
+    index: Option<usize>,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    /// Signalled when the queue gains space or the handle is dropped.
+    space: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    queue: VecDeque<Queued>,
+    /// Frames in a loop, once the first loop has ended.
+    count: Option<usize>,
+    closed: bool,
+}
+
+struct Queued {
+    index: usize,
+    /// Shared, so a loop kept in RAM is replayed without copying its pixels.
+    frame: Arc<Frame>,
+}
+
+impl Playback {
+    /// Starts playing the animation at `path`, whose first frame goes on screen now from the
+    /// preload cache: frame 1 is due at once and each later frame its delay after the one before.
+    /// Frames are downscaled to fit `max_dim`, as the decode workers do. `wake` is called from the
+    /// playback thread when a frame lands in an empty queue, so the main thread can sleep until
+    /// then; when it is already holding a frame it knows when to come back.
+    ///
+    /// A file that no longer reads, or no longer decodes, gives no frames: the first frame stays
+    /// on screen.
+    pub fn spawn<W>(path: PathBuf, max_dim: u32, wake: W) -> Self
+    where
+        W: Fn() + Send + 'static,
+    {
+        Self::spawn_keeping(path, max_dim, KEEP_BYTES, wake)
+    }
+
+    /// As [`Playback::spawn`], keeping the first loop in RAM only while it fits `keep_bytes`.
+    fn spawn_keeping<W>(path: PathBuf, max_dim: u32, keep_bytes: u64, wake: W) -> Self
+    where
+        W: Fn() + Send + 'static,
+    {
+        let shared = Arc::new(Shared {
+            state: Mutex::default(),
+            space: Condvar::new(),
+        });
+        let thread_shared = shared.clone();
+        thread::Builder::new()
+            .name("playback".to_owned())
+            .spawn(move || play(&thread_shared, &path, max_dim, keep_bytes, &wake))
+            .expect("the OS starts a thread");
+        Self {
+            shared,
+            clock: FrameClock::starting(Instant::now()),
+            index: None,
+        }
+    }
+
+    /// When the next frame is due, which may be past; `None` while no frame has arrived, and a
+    /// wake follows when one does. Never `None` for long unless playback has nothing more to show:
+    /// a one-frame animation, or a file that would not read again.
+    pub fn next_due(&self) -> Option<Instant> {
+        let waiting = !self.shared.lock().queue.is_empty();
+        waiting.then(|| self.clock.due())
+    }
+
+    /// The next frame, if it has arrived and is due by `now`; it then counts as shown at `now`.
+    /// Pixels and delay are the file's; the delay is already applied to [`Playback::next_due`].
+    pub fn take_due(&mut self, now: Instant) -> Option<Arc<Frame>> {
+        if now < self.clock.due() {
+            return None;
+        }
+        let queued = self.shared.lock().queue.pop_front()?;
+        self.shared.space.notify_one();
+        self.clock.shown(now, queued.frame.delay);
+        self.index = Some(queued.index);
+        Some(queued.frame)
+    }
+
+    /// Position in the loop, from 0, of the frame last taken; `None` before the first.
+    pub fn index(&self) -> Option<usize> {
+        self.index
+    }
+
+    /// Frames in a loop, known once the playback thread has decoded the whole first loop.
+    pub fn count(&self) -> Option<usize> {
+        self.shared.lock().count
+    }
+}
+
+impl Drop for Playback {
+    fn drop(&mut self) {
+        self.shared.lock().closed = true;
+        self.shared.space.notify_all();
+    }
+}
+
+impl Shared {
+    /// Neither side panics while holding the lock (decoding runs unlocked), so poisoning means
+    /// nothing here.
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Queues a frame, waiting while the queue is full. False once the handle is dropped.
+    fn push(&self, index: usize, frame: Arc<Frame>, wake: &impl Fn()) -> bool {
+        let mut state = self.lock();
+        while state.queue.len() >= QUEUE_DEPTH && !state.closed {
+            state = self
+                .space
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        if state.closed {
+            return false;
+        }
+        let was_empty = state.queue.is_empty();
+        state.queue.push_back(Queued { index, frame });
+        drop(state);
+        if was_empty {
+            wake();
+        }
+        true
+    }
+}
+
+fn play(shared: &Shared, path: &Path, max_dim: u32, keep_bytes: u64, wake: &impl Fn()) {
+    let Some(format) = Format::from_path(path) else {
+        return;
+    };
+    // Read whole and closed at once, so the file can be deleted or moved while it plays.
+    let Ok(data) = std::fs::read(path) else {
+        return;
+    };
+
+    let mut first = FirstLoop::new(keep_bytes);
+    for (index, frame) in frames(&data, format, max_dim).enumerate() {
+        let frame = Arc::new(frame);
+        first.decoded(frame.clone(), frame.pixels.len() as u64);
+        if !shared.push(index, frame, wake) {
+            return;
+        }
+    }
+    let later = first.end();
+    shared.lock().count = Some(later.count);
+    // One frame, as when damage follows the first, is already on screen: nothing moves.
+    if later.count < 2 {
+        return;
+    }
+
+    match later.kept {
+        Some(kept) => loop {
+            for (index, frame) in kept.iter().enumerate() {
+                if !shared.push(index, frame.clone(), wake) {
+                    return;
+                }
+            }
+        },
+        None => loop {
+            // The bytes and decoder are the same each pass, so damage ends every loop where it
+            // ended the first.
+            let mut decoded = 0;
+            for (index, frame) in frames(&data, format, max_dim).enumerate() {
+                decoded += 1;
+                if !shared.push(index, Arc::new(frame), wake) {
+                    return;
+                }
+            }
+            if decoded == 0 {
+                return;
+            }
+        },
+    }
+}
+
+/// The frames in order, ending at the first error or decoder panic: what decoded before either is
+/// the whole animation. Files are untrusted and the decoders third-party, so a panic costs the
+/// rest of the animation, not the app.
+fn frames(data: &[u8], format: Format, max_dim: u32) -> impl Iterator<Item = Frame> + '_ {
+    let mut frames = panic::catch_unwind(|| Frames::open(data, format, max_dim))
+        .ok()
+        .and_then(Result::ok);
+    std::iter::from_fn(move || {
+        let next = panic::catch_unwind(AssertUnwindSafe(|| frames.as_mut()?.next()));
+        match next {
+            Ok(Some(Ok(frame))) => Some(frame),
+            _ => {
+                frames = None;
+                None
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+    use std::time::Duration;
+
+    use super::*;
+    use crate::load::domain::animation::shown_for;
+
+    const CANVAS: [u16; 2] = [8, 4];
+    /// Delays in hundredths of a second, all different so a frame out of place shows.
+    const DELAYS: [u16; 3] = [2, 5, 1];
+
+    /// Three full-canvas frames, each one solid colour.
+    fn gif() -> Vec<u8> {
+        let mut data = Vec::new();
+        let mut encoder = gif::Encoder::new(&mut data, CANVAS[0], CANVAS[1], &[]).unwrap();
+        for (n, delay) in DELAYS.into_iter().enumerate() {
+            let colour = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]][n];
+            let mut pixels = colour.repeat(usize::from(CANVAS[0] * CANVAS[1]));
+            let mut frame = gif::Frame::from_rgba(CANVAS[0], CANVAS[1], &mut pixels);
+            frame.delay = delay;
+            encoder.write_frame(&frame).unwrap();
+        }
+        drop(encoder);
+        data
+    }
+
+    struct Played {
+        playback: Playback,
+        wakes: Receiver<()>,
+        _dir: tempfile::TempDir,
+        path: PathBuf,
+    }
+
+    /// Plays `data` as a GIF file, with the loop kept in RAM, as these tiny ones are by default,
+    /// or with nothing kept, so every loop is decoded again.
+    fn play(data: &[u8], streamed: bool) -> Played {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("animation.gif");
+        std::fs::write(&path, data).unwrap();
+        let (sender, wakes) = mpsc::channel();
+        let wake = move || {
+            let _ = sender.send(());
+        };
+        let playback = if streamed {
+            Playback::spawn_keeping(path.clone(), 16384, 0, wake)
+        } else {
+            Playback::spawn(path.clone(), 16384, wake)
+        };
+        Played {
+            playback,
+            wakes,
+            _dir: dir,
+            path,
+        }
+    }
+
+    impl Played {
+        /// The next frame, taken the moment it is due, sleeping between wakes as the main thread
+        /// would. Returns when it was due too.
+        fn next(&mut self) -> (Instant, Arc<Frame>) {
+            loop {
+                if let Some(due) = self.playback.next_due() {
+                    let frame = self.playback.take_due(due).expect("a frame is due");
+                    return (due, frame);
+                }
+                self.wakes
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("a wake when a frame lands");
+            }
+        }
+
+        /// `loops` loops' frames, checking each one's position and that each was due its
+        /// predecessor's delay after it.
+        fn loops(&mut self, loops: usize, count: usize) -> Vec<Arc<Frame>> {
+            let mut frames = Vec::new();
+            let mut previous: Option<(Instant, Duration)> = None;
+            for n in 0..loops * count {
+                let (due, frame) = self.next();
+                assert_eq!(self.playback.index(), Some(n % count));
+                if let Some((was_due, delay)) = previous {
+                    assert_eq!(due, was_due + shown_for(delay));
+                }
+                previous = Some((due, frame.delay));
+                frames.push(frame);
+            }
+            frames
+        }
+    }
+
+    fn colour(frame: &Frame) -> [u8; 4] {
+        frame.pixels[..4].try_into().unwrap()
+    }
+
+    #[test]
+    fn three_loops_play_the_same_frames_whether_kept_or_streamed() {
+        let data = gif();
+        let mut kept = play(&data, false);
+        let kept_frames = kept.loops(3, 3);
+        assert_eq!(kept.playback.count(), Some(3));
+        let mut streamed = play(&data, true);
+        let streamed_frames = streamed.loops(3, 3);
+        assert_eq!(streamed.playback.count(), Some(3));
+
+        let first_loop: Vec<_> = kept_frames[..3]
+            .iter()
+            .map(|frame| (colour(frame), frame.delay))
+            .collect();
+        let ms = Duration::from_millis;
+        assert_eq!(
+            first_loop,
+            [
+                ([255, 0, 0, 255], ms(20)),
+                ([0, 255, 0, 255], ms(50)),
+                ([0, 0, 255, 255], ms(10)),
+            ]
+        );
+        for (n, (a, b)) in kept_frames.iter().zip(&streamed_frames).enumerate() {
+            let original = &kept_frames[n % 3];
+            for frame in [a, b] {
+                assert_eq!(frame.size, [8, 4], "frame {n}");
+                assert_eq!(frame.pixels, original.pixels, "frame {n}");
+                assert_eq!(frame.delay, original.delay, "frame {n}");
+            }
+        }
+        // Each mode was forced: a kept loop replays the very frames decoded first, a streamed one
+        // decodes them again.
+        for n in 3..9 {
+            assert!(Arc::ptr_eq(&kept_frames[n], &kept_frames[n % 3]), "{n}");
+            assert!(
+                !Arc::ptr_eq(&streamed_frames[n], &streamed_frames[n % 3]),
+                "{n}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_frame_is_not_taken_before_it_is_due() {
+        let mut played = play(&gif(), false);
+        played.next();
+        let due = loop {
+            if let Some(due) = played.playback.next_due() {
+                break due;
+            }
+            played.wakes.recv_timeout(Duration::from_secs(10)).unwrap();
+        };
+        assert!(
+            played
+                .playback
+                .take_due(due - Duration::from_millis(1))
+                .is_none()
+        );
+        assert_eq!(played.playback.index(), Some(0));
+        assert!(played.playback.take_due(due).is_some());
+        assert_eq!(played.playback.index(), Some(1));
+    }
+
+    #[test]
+    fn damage_after_frame_k_loops_the_frames_before_it() {
+        let data = gif();
+        // The trailer and the end of the third frame's pixel data.
+        let cut = &data[..data.len() - 4];
+        for streamed in [false, true] {
+            let mut played = play(cut, streamed);
+            let frames = played.loops(3, 2);
+            assert_eq!(played.playback.count(), Some(2), "streamed: {streamed}");
+            let colours: Vec<_> = frames.iter().map(|frame| colour(frame)).collect();
+            assert_eq!(
+                colours,
+                [[255, 0, 0, 255], [0, 255, 0, 255]].repeat(3),
+                "streamed: {streamed}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_deleted_while_it_plays_keeps_playing() {
+        let mut played = play(&gif(), true);
+        // The file is read before the first frame lands.
+        played
+            .wakes
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a frame lands");
+        // On Windows this fails while any handle to the file is open.
+        std::fs::remove_file(&played.path).unwrap();
+        // The thread may start the second loop before the file is gone, but with the queue full
+        // it cannot start the third until frames are taken after it.
+        let frames = played.loops(3, 3);
+        assert_eq!(frames.len(), 9);
+    }
+
+    #[test]
+    fn dropping_the_handle_with_a_full_queue_ends_the_thread_promptly() {
+        let played = play(&gif(), false);
+        played
+            .wakes
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a frame lands");
+        // Frames this small fill the queue at once; the thread then waits for space.
+        thread::sleep(Duration::from_millis(200));
+        let Played {
+            playback, wakes, ..
+        } = played;
+        let dropped = Instant::now();
+        drop(playback);
+        // The thread owns the wake closure, so the channel disconnects when the thread ends.
+        loop {
+            match wakes.recv_timeout(Duration::from_millis(100)) {
+                Ok(()) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => panic!("the thread is still running"),
+            }
+        }
+        assert!(dropped.elapsed() < Duration::from_millis(100));
+    }
+}

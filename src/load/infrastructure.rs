@@ -18,6 +18,11 @@ use crate::load::domain::{DecodeError, Decoded, MAX_PIXELS, check_size, confirm,
 use crate::load::infrastructure::frames::Frames;
 
 pub mod frames;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the app starts playback in SSR-37")
+)]
+pub mod playback;
 pub mod workers;
 
 /// Decodes the image at `path`, downscaling it if a side exceeds `max_dim` (the GPU's texture

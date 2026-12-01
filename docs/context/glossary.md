@@ -24,6 +24,7 @@ The project's ubiquitous language, one row per concept; the index's *Language* s
 | Notice | A short text shown over the image that fades after a few seconds, for errors, progress and confirmations. | toast, popup | |
 | Pan | Moving a zoomed image within the window by drag or arrow keys. | scroll | |
 | Pending keys | A count or the first key of a two-key Vim binding, shown in the bottom-right corner until the binding completes or Esc clears it. | | `Keys::pending` |
+| Playback | Showing an animation's frames in turn, each for its delay, looping forever, while it is the current image; its frames are decoded on a playback thread of their own. | | `load::infrastructure::playback::Playback`; its rules are `load::domain::animation` |
 | Preferences | The owner's persisted options, kept in `superslide-prefs.toml` beside the executable, and the screen opened with P (Vim: `:`) that edits them. | settings, config, options | `prefs` slice; the options are `Preferences`, the file `TomlFile<Preferences>`, the open screen `Screen` |
 | Preload cache | Decoded images held on the GPU under a memory budget so navigation shows them without waiting. | | `PreloadCache` |
 | Preload window | The images the preload cache wants: the current image, 3 ahead and 1 behind in the direction of travel. | | `preload_window` |
