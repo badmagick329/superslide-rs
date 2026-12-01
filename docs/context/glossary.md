@@ -5,6 +5,7 @@ The project's ubiquitous language, one row per concept; the index's *Language* s
 | Term | Meaning | Avoid | In code |
 | --- | --- | --- | --- |
 | Advance limit | The shortest interval between image changes while a key that moves through the image list is held: Space or Backspace, or Vim's j, k, Ctrl+D or Ctrl+U. | fast-forward, fast-back | `AdvanceLimit` |
+| Animation | A GIF or WebP image with more than one frame; a one-frame GIF or WebP is a still image. | moving image | `Decoded::animated`, `Cached::animated`; frames come from `load::infrastructure::frames::Frames` |
 | Chosen order | The order last set with a sort key (N, D, Z, S, V or G); every open takes it, a shuffle shuffled anew. Kept in the session. | default sort, last sort | `Shown::chosen_order`; applied by `Open::order` |
 | Clipboard image | An image pasted with Ctrl+V, shown in place of the current image but outside the image list; file actions, marks, Ctrl+C and Ctrl+Shift+C are disabled on it. | pasted image | `Showing::Image` with no path while `Shown::pasted` is set |
 | Count | Digits typed before a Vim key to say how many or which: `5j` moves five images, `5G` goes to the fifth. | prefix, number argument | `vim::Vim::count` |
@@ -14,7 +15,7 @@ The project's ubiquitous language, one row per concept; the index's *Language* s
 | Fit | The zoom level at which the whole image fits the window; every image opens at fit. | | |
 | Group by subfolder | Ordering that keeps each subfolder's images together, sorted by the sort mode within each group; Ctrl+Left/Right (Vim: gg / G) jumps between groups. | | `Order::grouped`, `ImageList::jump_group` |
 | Help overlay | The panel ? opens over the image, listing every binding, scrollable and filterable with /. While open it takes all input. | cheat sheet, shortcuts screen | `help` slice; rows are the keymap's `BINDINGS` |
-| Image | A JPG, PNG, TGA or BMP file the viewer can show. | photo, slide, picture | |
+| Image | A JPG, PNG, TGA, BMP, GIF or WebP file the viewer can show; an animation shows its first frame. | photo, slide, picture | |
 | Image list | The ordered images from the last open, without skipped folders, after the sort mode and grouping are applied. | playlist | `ImageList`; its order is `Order` |
 | Info overlay | Text in the bottom-left corner describing the image on screen; I cycles it through hidden, file name only and full details. | | `info_overlay` slice; its mode is `InfoOverlay`, kept in `Preferences` |
 | Keymap | The set of key bindings in use, a preference: classic (the original's keys, the default) or Vim. Mouse bindings are the same in both. | key scheme, shortcuts, Vim mode | `prefs::domain::Keymap`; run by `shell::keymap::Keys` |

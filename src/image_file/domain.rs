@@ -10,11 +10,13 @@ pub enum Format {
     Png,
     Tga,
     Bmp,
+    Gif,
+    Webp,
 }
 
 impl Format {
     /// Every extension `from_path` accepts, for the open dialog's filter.
-    pub const EXTENSIONS: [&str; 5] = ["jpg", "jpeg", "png", "tga", "bmp"];
+    pub const EXTENSIONS: [&str; 7] = ["jpg", "jpeg", "png", "tga", "bmp", "gif", "webp"];
 
     /// From the extension, case-insensitive; `None` for anything else. This is what makes a file
     /// an image to the scan.
@@ -25,6 +27,8 @@ impl Format {
             "png" => Format::Png,
             "tga" => Format::Tga,
             "bmp" => Format::Bmp,
+            "gif" => Format::Gif,
+            "webp" => Format::Webp,
             _ => return None,
         })
     }
@@ -35,6 +39,8 @@ impl Format {
             Format::Png => "PNG",
             Format::Tga => "TGA",
             Format::Bmp => "BMP",
+            Format::Gif => "GIF",
+            Format::Webp => "WebP",
         }
     }
 
@@ -46,6 +52,11 @@ impl Format {
             Some(Format::Png)
         } else if data.starts_with(b"BM") {
             Some(Format::Bmp)
+        } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+            Some(Format::Gif)
+        } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
+            // RIFF is a container; bytes 4 to 7 are its length, and 8 to 11 say what it holds.
+            Some(Format::Webp)
         } else {
             None
         }
@@ -89,11 +100,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_five_extensions_are_images_in_any_case() {
-        for name in ["a.jpg", "a.JPEG", "a.Png", "a.tga", "a.BMP"] {
+    fn only_the_seven_extensions_are_images_in_any_case() {
+        let names = [
+            "a.jpg", "a.JPEG", "a.Png", "a.tga", "a.BMP", "a.gif", "a.GIF", "a.webp", "a.WebP",
+        ];
+        for name in names {
             assert!(Format::from_path(Path::new(name)).is_some(), "{name}");
         }
-        for name in ["a.gif", "a.webp", "a.jpg.txt", "jpg", "a."] {
+        for name in ["a.avif", "a.tiff", "a.jpg.txt", "jpg", "a."] {
             assert!(Format::from_path(Path::new(name)).is_none(), "{name}");
         }
         for extension in Format::EXTENSIONS {

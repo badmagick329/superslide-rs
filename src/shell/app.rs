@@ -95,6 +95,9 @@ struct Cached {
     /// In the file; the texture is smaller when it was downscaled to the GPU's limit.
     original_size: [u32; 2],
     orientation: Orientation,
+    /// The texture is then the first frame; playback starts from it when this image is shown.
+    #[expect(dead_code, reason = "playback (SSR-37) reads it")]
+    animated: bool,
 }
 
 /// What is on screen. It changes only once the current image is ready, so an image change never
@@ -1155,6 +1158,7 @@ impl Shown {
                     texture: Rc::new(texture),
                     original_size: decoded.original_size,
                     orientation: decoded.orientation,
+                    animated: decoded.animated,
                 };
                 (bytes, Ok(cached))
             }

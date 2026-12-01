@@ -1,4 +1,5 @@
-//! Decoding with the third-party decoders: zune-jpeg for JPEG, `image` for the rest, kamadak-exif
+//! Decoding with the third-party decoders: zune-jpeg for JPEG, `image` for the rest (with
+//! `image-webp` for a WebP's frame count), kamadak-exif
 //! for orientation and fast_image_resize for the oversize downscale. Their output is checked
 //! against `load::domain`'s rules before it is trusted.
 
@@ -14,11 +15,14 @@ use zune_jpeg::zune_core::options::DecoderOptions;
 
 use crate::image_file::domain::{Format, Orientation};
 use crate::load::domain::{DecodeError, Decoded, MAX_PIXELS, check_size, confirm, fit_within};
+use crate::load::infrastructure::frames::Frames;
 
+pub mod frames;
 pub mod workers;
 
 /// Decodes the image at `path`, downscaling it if a side exceeds `max_dim` (the GPU's texture
-/// limit). The format comes from the extension, as for the scan.
+/// limit). The format comes from the extension, as for the scan. A GIF or WebP decodes to its first
+/// frame.
 pub fn decode(path: &Path, max_dim: u32) -> Result<Decoded, DecodeError> {
     let format = Format::from_path(path)
         .ok_or_else(|| DecodeError::Unsupported("Not an image this viewer opens".to_owned()))?;
@@ -27,12 +31,16 @@ pub fn decode(path: &Path, max_dim: u32) -> Result<Decoded, DecodeError> {
 }
 
 fn decode_bytes(data: &[u8], format: Format, max_dim: u32) -> Result<Decoded, DecodeError> {
+    if let Format::Gif | Format::Webp = format {
+        return decode_first_frame(data, format, max_dim);
+    }
     confirm(format, data)?;
     let (original_size, pixels) = match format {
         Format::Jpeg => decode_jpeg(data)?,
         Format::Png => decode_with_image(data, ImageFormat::Png)?,
         Format::Tga => decode_with_image(data, ImageFormat::Tga)?,
         Format::Bmp => decode_with_image(data, ImageFormat::Bmp)?,
+        Format::Gif | Format::Webp => unreachable!("decoded as frames above"),
     };
     let orientation = match format {
         Format::Jpeg => jpeg_orientation(data),
@@ -44,6 +52,23 @@ fn decode_bytes(data: &[u8], format: Format, max_dim: u32) -> Result<Decoded, De
         original_size,
         pixels,
         orientation,
+        animated: false,
+    })
+}
+
+/// The first frame, composited to the full canvas. Neither format's orientation is read: both
+/// show as stored, as PNG does.
+fn decode_first_frame(data: &[u8], format: Format, max_dim: u32) -> Result<Decoded, DecodeError> {
+    let mut frames = Frames::open(data, format, max_dim)?;
+    let first = frames
+        .next()
+        .unwrap_or_else(|| Err(DecodeError::damaged("the file holds no frames")))?;
+    Ok(Decoded {
+        size: first.size,
+        original_size: frames.canvas(),
+        pixels: first.pixels,
+        orientation: Orientation::Normal,
+        animated: frames.second_frame_follows(),
     })
 }
 
@@ -168,12 +193,15 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Instant;
 
+    use std::time::Duration;
+
     use image::{GrayImage, Luma, Rgb, RgbImage, Rgba, RgbaImage};
 
     use super::*;
 
     const RED: [u8; 4] = [255, 0, 0, 255];
     const BLUE: [u8; 4] = [0, 0, 255, 255];
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
 
     fn encode(image: impl Into<DynamicImage>, format: ImageFormat) -> Vec<u8> {
         let mut data = Vec::new();
@@ -211,6 +239,55 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures")
             .join(name)
+    }
+
+    /// `halves(8, 4)` for 100 ms, then a 2 × 2 green patch at (1, 1) for 50 ms that leaves the
+    /// rest of the canvas as the first frame drew it.
+    fn animated_gif() -> Vec<u8> {
+        let mut data = Vec::new();
+        let mut encoder = gif::Encoder::new(&mut data, 8, 4, &[]).unwrap();
+        encoder.set_repeat(gif::Repeat::Infinite).unwrap();
+        let mut pixels = halves_rgba(8, 4);
+        let mut first = gif::Frame::from_rgba(8, 4, &mut pixels);
+        // In hundredths of a second.
+        first.delay = 10;
+        first.dispose = gif::DisposalMethod::Keep;
+        encoder.write_frame(&first).unwrap();
+        let mut pixels = GREEN.repeat(4);
+        let mut patch = gif::Frame::from_rgba(2, 2, &mut pixels);
+        (patch.left, patch.top, patch.delay) = (1, 1, 5);
+        encoder.write_frame(&patch).unwrap();
+        drop(encoder);
+        data
+    }
+
+    /// The fixture `animated.webp` cut to its first frame, keeping the animation flag: encoders
+    /// write a single frame as a still WebP, but a file may still be flagged with one frame.
+    fn one_frame_animated_webp() -> Vec<u8> {
+        let full = std::fs::read(fixture("animated.webp")).unwrap();
+        let mut data = full[..12].to_vec();
+        let mut at = 12;
+        let mut frames = 0;
+        while at + 8 <= full.len() {
+            let size = u32::from_le_bytes(full[at + 4..at + 8].try_into().unwrap()) as usize;
+            let end = (at + 8 + size + size % 2).min(full.len());
+            let is_frame = &full[at..at + 4] == b"ANMF";
+            if !is_frame || frames == 0 {
+                data.extend(&full[at..end]);
+            }
+            frames += usize::from(is_frame);
+            at = end;
+        }
+        assert_eq!(frames, 3, "the fixture changed");
+        let riff = u32::try_from(data.len() - 8).unwrap();
+        data[4..8].copy_from_slice(&riff.to_le_bytes());
+        data
+    }
+
+    fn halves_rgba(width: u32, height: u32) -> Vec<u8> {
+        DynamicImage::from(halves(width, height))
+            .into_rgba8()
+            .into_raw()
     }
 
     #[test]
@@ -259,6 +336,132 @@ mod tests {
     }
 
     #[test]
+    fn gif_and_webp_decode_to_their_first_frame_and_say_if_animated() {
+        let halves_8x4 = halves_rgba(8, 4);
+        let translucent = RgbaImage::from_pixel(2, 2, Rgba([10, 20, 30, 128]));
+        let cases = [
+            (
+                "still GIF",
+                Format::Gif,
+                encode(halves(8, 4), ImageFormat::Gif),
+                false,
+            ),
+            ("animated GIF", Format::Gif, animated_gif(), true),
+            (
+                "still WebP",
+                Format::Webp,
+                encode(halves(8, 4), ImageFormat::WebP),
+                false,
+            ),
+            (
+                "animated WebP",
+                Format::Webp,
+                std::fs::read(fixture("animated.webp")).unwrap(),
+                true,
+            ),
+            (
+                "one-frame animated WebP",
+                Format::Webp,
+                one_frame_animated_webp(),
+                false,
+            ),
+        ];
+        for (name, format, data, animated) in cases {
+            let decoded = decode_bytes(&data, format, 16384).unwrap();
+            assert_eq!(decoded.size, [8, 4], "{name}");
+            assert_eq!(decoded.original_size, [8, 4], "{name}");
+            assert_eq!(decoded.pixels, halves_8x4, "{name}");
+            assert_eq!(decoded.orientation, Orientation::Normal, "{name}");
+            assert_eq!(decoded.animated, animated, "{name}");
+        }
+
+        let webp = encode(translucent, ImageFormat::WebP);
+        let webp = decode_bytes(&webp, Format::Webp, 16384).unwrap();
+        assert_eq!(pixel(&webp, 1, 1), [10, 20, 30, 128]);
+
+        let lossy = std::fs::read(fixture("still-lossy.webp")).unwrap();
+        let lossy = decode_bytes(&lossy, Format::Webp, 16384).unwrap();
+        assert_eq!(lossy.size, [8, 4]);
+        assert!(!lossy.animated);
+        assert!(
+            near(pixel(&lossy, 0, 0), RED, 48),
+            "{:?}",
+            pixel(&lossy, 0, 0)
+        );
+        assert!(
+            near(pixel(&lossy, 7, 3), BLUE, 48),
+            "{:?}",
+            pixel(&lossy, 7, 3)
+        );
+    }
+
+    #[test]
+    fn frames_come_in_order_each_composited_to_the_canvas() {
+        let gif = animated_gif();
+        let frames: Vec<_> = Frames::open(&gif, Format::Gif, 16384)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].pixels, halves_rgba(8, 4));
+        assert_eq!(frames[0].delay, Duration::from_millis(100));
+        let second = &frames[1];
+        assert_eq!(second.delay, Duration::from_millis(50));
+        let at = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * 8 + x) * 4) as usize;
+            second.pixels[i..i + 4].try_into().unwrap()
+        };
+        assert_eq!([at(1, 1), at(2, 2)], [GREEN, GREEN]);
+        // Outside the patch, the first frame shows through.
+        assert_eq!([at(0, 0), at(3, 3), at(7, 0)], [RED, RED, BLUE]);
+
+        let webp = std::fs::read(fixture("animated.webp")).unwrap();
+        let mut frames = Frames::open(webp, Format::Webp, 16384).unwrap();
+        assert_eq!(frames.canvas(), [8, 4]);
+        let corners: Vec<_> = frames
+            .by_ref()
+            .map(|frame| {
+                let frame = frame.unwrap();
+                assert_eq!(frame.delay, Duration::from_millis(100));
+                let pixels = &frame.pixels;
+                [&pixels[..4], &pixels[pixels.len() - 4..]].map(|p| <[u8; 4]>::try_from(p).unwrap())
+            })
+            .collect();
+        // The fixture's later frames, as ImageMagick encoded them, are one step off full intensity.
+        let expected = [[RED, BLUE], [GREEN, GREEN], [BLUE, BLUE]];
+        assert_eq!(corners.len(), expected.len());
+        for (actual, expected) in corners.iter().zip(expected) {
+            assert!(
+                actual.iter().zip(expected).all(|(&a, e)| near(a, e, 1)),
+                "{corners:?}"
+            );
+        }
+        assert!(frames.next().is_none());
+
+        // Every frame is downscaled as a still image would be.
+        let mut shrunk = Frames::open(&gif, Format::Gif, 4).unwrap();
+        assert_eq!(shrunk.canvas(), [8, 4]);
+        let frame = shrunk.nth(1).unwrap().unwrap();
+        assert_eq!(frame.size, [4, 2]);
+        assert_eq!(frame.pixels.len(), 4 * 2 * 4);
+    }
+
+    #[test]
+    fn damage_after_the_first_frame_ends_the_frames_there() {
+        let gif = animated_gif();
+        // The trailer and the end of the patch's pixel data.
+        let cut = &gif[..gif.len() - 4];
+        let mut frames = Frames::open(cut, Format::Gif, 16384).unwrap();
+        assert!(frames.next().unwrap().is_ok());
+        assert!(frames.next().unwrap().is_err());
+        assert!(frames.next().is_none());
+        // Only one frame decodes, so it shows as a still image.
+        let decoded = decode_bytes(cut, Format::Gif, 16384).unwrap();
+        assert_eq!(decoded.pixels, halves_rgba(8, 4));
+        assert!(!decoded.animated);
+    }
+
+    #[test]
     fn decode_reads_the_file_its_extension_names() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("a.PNG");
@@ -266,7 +469,7 @@ mod tests {
         assert_eq!(decode(&path, 16384).unwrap().size, [4, 2]);
         let gone = folder.path().join("gone.png");
         assert!(matches!(decode(&gone, 16384), Err(DecodeError::Io(_))));
-        let other = folder.path().join("a.gif");
+        let other = folder.path().join("a.avif");
         assert!(matches!(
             decode(&other, 16384),
             Err(DecodeError::Unsupported(_))
@@ -325,6 +528,8 @@ mod tests {
             (Format::Tga, ImageFormat::Tga),
             (Format::Bmp, ImageFormat::Bmp),
             (Format::Jpeg, ImageFormat::Jpeg),
+            (Format::Gif, ImageFormat::Gif),
+            (Format::Webp, ImageFormat::WebP),
         ];
         for (format, encoding) in formats {
             assert!(
@@ -340,6 +545,24 @@ mod tests {
                 assert!(
                     matches!(result, Err(DecodeError::Corrupt(_))),
                     "{format:?} cut at {cut}: {:?}",
+                    result.err()
+                );
+            }
+        }
+        let animations = [
+            (Format::Gif, animated_gif()),
+            (
+                Format::Webp,
+                std::fs::read(fixture("animated.webp")).unwrap(),
+            ),
+        ];
+        for (format, data) in animations {
+            // Cuts in the header, and in the first frame.
+            for cut in [10, 30, 50] {
+                let result = decode_bytes(&data[..cut], format, 16384);
+                assert!(
+                    matches!(result, Err(DecodeError::Corrupt(_))),
+                    "animated {format:?} cut at {cut}: {:?}",
                     result.err()
                 );
             }
@@ -381,10 +604,24 @@ mod tests {
             decode_bytes(&jpeg, Format::Tga, 16384),
             Err(DecodeError::Unsupported(_))
         ));
-        let error = decode_bytes(b"GIF89a....", Format::Jpeg, 16384)
+        let error = decode_bytes(b"RIFF....AVI ", Format::Jpeg, 16384)
             .err()
             .unwrap();
         assert_eq!(error.to_string(), "Not a JPEG file");
+
+        let error = decode_bytes(&png, Format::Gif, 16384).err().unwrap();
+        assert_eq!(error.to_string(), "Misnamed: a PNG file, not GIF");
+        let gif = encode(halves(4, 4), ImageFormat::Gif);
+        let error = decode_bytes(&gif, Format::Webp, 16384).err().unwrap();
+        assert_eq!(error.to_string(), "Misnamed: a GIF file, not WebP");
+        let webp = encode(halves(4, 4), ImageFormat::WebP);
+        let error = decode_bytes(&webp, Format::Gif, 16384).err().unwrap();
+        assert_eq!(error.to_string(), "Misnamed: a WebP file, not GIF");
+        // A RIFF that holds something else is no WebP.
+        let error = decode_bytes(b"RIFF\x04\0\0\0WAVE", Format::Webp, 16384)
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "Not a WebP file");
     }
 
     #[test]
@@ -404,6 +641,19 @@ mod tests {
         bmp[18..22].copy_from_slice(&20_000i32.to_le_bytes());
         bmp[22..26].copy_from_slice(&20_000i32.to_le_bytes());
         let error = decode_bytes(&bmp, Format::Bmp, 16384).err().unwrap();
+        assert!(matches!(error, DecodeError::Unsupported(_)), "{error}");
+
+        // A GIF's logical screen patched to 65535 × 65535.
+        let mut gif = animated_gif();
+        gif[6..10].copy_from_slice(&[0xFF; 4]);
+        let error = decode_bytes(&gif, Format::Gif, 16384).err().unwrap();
+        assert!(matches!(error, DecodeError::Unsupported(_)), "{error}");
+
+        // An animated WebP's canvas (VP8X, stored less one) patched to 2^24 × 2^24.
+        let mut webp = std::fs::read(fixture("animated.webp")).unwrap();
+        assert_eq!(&webp[12..16], b"VP8X");
+        webp[24..30].copy_from_slice(&[0xFF; 6]);
+        let error = decode_bytes(&webp, Format::Webp, 16384).err().unwrap();
         assert!(matches!(error, DecodeError::Unsupported(_)), "{error}");
     }
 

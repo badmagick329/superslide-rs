@@ -155,5 +155,6 @@ fn paste(loading: &Loading) -> Result<Decoded, PasteFailure> {
         original_size,
         pixels,
         orientation: Orientation::Normal,
+        animated: false,
     })
 }

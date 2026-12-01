@@ -22,6 +22,9 @@ pub struct Decoded {
     /// RGBA8 in sRGB, row-major, no row padding.
     pub pixels: Vec<u8>,
     pub orientation: Orientation,
+    /// A GIF or WebP with more than one frame. `pixels` are then its first frame, composited to
+    /// the full canvas; playback decodes the rest from the file.
+    pub animated: bool,
 }
 
 /// Why an image did not decode. `Display` is the one line the error card shows.
