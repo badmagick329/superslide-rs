@@ -1,6 +1,6 @@
 # GIF and WebP, with animation playback
 
-Status: Proposed (2026-12-01). Supersedes the *Formats* line and the *more formats* cut of [v1 scope](2026-10-10-v1-scope.md) once accepted.
+Status: Accepted (2026-12-01). Supersedes the *Formats* line and the *more formats* cut of [v1 scope](2026-10-10-v1-scope.md).
 
 ## Context
 
@@ -11,7 +11,7 @@ Holding every frame breaks the preload cache. Its budget is GPU texture bytes, 1
 ## Decision
 
 - **Formats.** `gif` and `webp`, through `image`'s `gif` and `webp` features (the `gif` and `image-webp` crates, both pure Rust). Signatures confirm them as for the others: `GIF87a` or `GIF89a`; `RIFF`, four length bytes, then `WEBP`. Lossy, lossless and alpha WebP all open. Neither format's orientation is read: both show as stored, as PNG does.
-- **An animation is a file with more than one frame.** A one-frame GIF or WebP is a still image and takes today's path unchanged. The decode worker tells them apart: WebP from its header (`WebPDecoder::has_animation`); GIF by whether a second frame follows the first.
+- **An animation is a file with more than one frame.** A one-frame GIF or WebP is a still image and takes today's path unchanged. The decode worker tells them apart: WebP from its header: the animation flag and a frame count above one, both read from chunk headers without decoding pixels (`image_webp::WebPDecoder::num_frames`; `image` exposes only the flag, and an animated WebP may hold one frame, so `image-webp` becomes a direct dependency at the version `image` uses); GIF by whether a second frame follows the first.
 - **The preload cache holds first frames only.** A decode worker decodes an animation's first frame, composited to the full canvas, and the cache keeps it like any still image, at the same texture cost. Neighbouring animations therefore cost the budget no more than stills, and paging onto one shows its first frame at once.
 - **Playback streams frames on its own thread.** When an animation becomes the image on screen, a playback thread reads the file into memory once, so no handle stays open and Delete and move still work, and decodes frames in order into a queue three frames deep. The decode workers are left to the preload window: a long animation would otherwise hold a worker for as long as it is on screen.
 - **One playback texture.** The main thread writes each frame, when it is due, into one texture the size of the canvas and regenerates its mips without waiting for the GPU. The cache's first-frame texture stays untouched, so it still shows frame 1 when the owner returns. GPU memory for playback is one frame, whatever the animation's length; it sits outside the preload budget and is freed when the animation leaves the screen.
