@@ -7,10 +7,6 @@ use std::io;
 
 use crate::image_file::domain::{Format, Orientation};
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by playback, which the app starts in SSR-37")
-)]
 pub mod animation;
 pub mod preload;
 

@@ -63,6 +63,29 @@ impl ImageTexture {
     }
 }
 
+/// The playback texture: one per animation on screen, the canvas size, rewritten with each frame
+/// from the second on. Its mip passes are built once, so a frame costs only the write and the
+/// draws. Dropping it frees the texture.
+pub struct FrameTexture {
+    image: ImageTexture,
+    texture: wgpu::Texture,
+    mips: Vec<MipPass>,
+}
+
+impl FrameTexture {
+    /// What the quad draws, as for a cached image.
+    pub fn image(&self) -> &ImageTexture {
+        &self.image
+    }
+}
+
+/// Renders one mip level from the level above it.
+struct MipPass {
+    /// The level above, with the mip sampler.
+    source: wgpu::BindGroup,
+    target: wgpu::TextureView,
+}
+
 /// One frame of egui output, tessellated, ready to paint over the image.
 pub struct UiFrame {
     pub primitives: Vec<egui::ClippedPrimitive>,
@@ -254,22 +277,65 @@ impl Renderer {
     /// Blocks until the GPU has finished: the logged time is the real upload time, and the staging
     /// copies are freed before the next upload queues more.
     pub fn upload(&self, size: [u32; 2], pixels: &[u8]) -> ImageTexture {
-        let [width, height] = size;
-        assert_eq!(
-            pixels.len() as u64,
-            u64::from(width) * u64::from(height) * 4,
-            "pixel buffer does not match {width} × {height}"
-        );
         let start = Instant::now();
-        let levels = mip_level_count(size);
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+        let texture = self.create_image_texture(size);
+        self.write_level_0(&texture, size, pixels);
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encode_mips(&mut encoder, &self.mip_pipeline, &self.mip_passes(&texture));
+        let submission = self.queue.submit([encoder.finish()]);
+        // An error here means the device is lost; the next frame's surface reconfigure handles it.
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: None,
+        });
+
+        let image = self.image_texture(&texture, size);
+        let [width, height] = size;
+        eprintln!(
+            "superslide: uploaded {width} × {height} ({} mip levels, {} MB) in {} ms",
+            texture.mip_level_count(),
+            texture_bytes(size) >> 20,
+            start.elapsed().as_millis()
+        );
+        image
+    }
+
+    /// An empty playback texture of `size`, the animation's canvas as decoded, for
+    /// [`Renderer::write_frame`] to fill.
+    pub fn frame_texture(&self, size: [u32; 2]) -> FrameTexture {
+        let texture = self.create_image_texture(size);
+        FrameTexture {
+            image: self.image_texture(&texture, size),
+            mips: self.mip_passes(&texture),
+            texture,
+        }
+    }
+
+    /// Writes one frame's pixels (sRGB RGBA, row-major, no padding, the texture's size) into
+    /// `target` and regenerates its mips. Unlike [`Renderer::upload`] it does not wait for the
+    /// GPU: it runs at the animation's rate on the main thread, and the queue orders the write
+    /// before the next draw anyway.
+    pub fn write_frame(&self, target: &FrameTexture, pixels: &[u8]) {
+        self.write_level_0(&target.texture, target.image.size, pixels);
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encode_mips(&mut encoder, &self.mip_pipeline, &target.mips);
+        self.queue.submit([encoder.finish()]);
+        // Frees the staging copies of frames the GPU has finished with, without waiting for this
+        // one: nothing else on a playing animation's path would, so they would pile up.
+        let _ = self.device.poll(wgpu::PollType::Poll);
+    }
+
+    /// An `Rgba8UnormSrgb` texture of `size` with a full mip chain, which the mip passes render
+    /// into.
+    fn create_image_texture(&self, [width, height]: [u32; 2]) -> wgpu::Texture {
+        self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("image"),
             size: wgpu::Extent3d {
                 width,
                 height,
                 depth_or_array_layers: 1,
             },
-            mip_level_count: levels,
+            mip_level_count: mip_level_count([width, height]),
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: IMAGE_FORMAT,
@@ -277,8 +343,17 @@ impl Renderer {
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
-        });
+        })
+    }
 
+    /// Queues `pixels` into the texture's base level, in slices of `UPLOAD_CHUNK_BYTES`.
+    fn write_level_0(&self, texture: &wgpu::Texture, size: [u32; 2], pixels: &[u8]) {
+        let [width, height] = size;
+        assert_eq!(
+            pixels.len() as u64,
+            u64::from(width) * u64::from(height) * 4,
+            "pixel buffer does not match {width} × {height}"
+        );
         let row_bytes = width * 4;
         let chunk_rows = (UPLOAD_CHUNK_BYTES / row_bytes).max(1);
         for top in (0..height).step_by(chunk_rows as usize) {
@@ -287,7 +362,7 @@ impl Renderer {
             let end = start + rows as usize * row_bytes as usize;
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
+                    texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d { x: 0, y: top, z: 0 },
                     aspect: wgpu::TextureAspect::All,
@@ -305,8 +380,10 @@ impl Renderer {
                 },
             );
         }
+    }
 
-        let mut encoder = self.device.create_command_encoder(&Default::default());
+    /// One pass per level below the base, each sampling the level above.
+    fn mip_passes(&self, texture: &wgpu::Texture) -> Vec<MipPass> {
         let level_view = |level| {
             texture.create_view(&wgpu::TextureViewDescriptor {
                 base_mip_level: level,
@@ -314,47 +391,29 @@ impl Renderer {
                 ..Default::default()
             })
         };
-        for level in 1..levels {
-            let source = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("mip"),
-                layout: &self.mip_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&level_view(level - 1)),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.mip_sampler),
-                    },
-                ],
-            });
-            let target = level_view(level);
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("mip"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(&self.mip_pipeline);
-            pass.set_bind_group(0, &source, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        let submission = self.queue.submit([encoder.finish()]);
-        // An error here means the device is lost; the next frame's surface reconfigure handles it.
-        let _ = self.device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: None,
-        });
+        (1..texture.mip_level_count())
+            .map(|level| MipPass {
+                source: self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("mip"),
+                    layout: &self.mip_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&level_view(level - 1)),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.mip_sampler),
+                        },
+                    ],
+                }),
+                target: level_view(level),
+            })
+            .collect()
+    }
 
-        let image = ImageTexture {
+    fn image_texture(&self, texture: &wgpu::Texture, size: [u32; 2]) -> ImageTexture {
+        ImageTexture {
             size,
             bind_group: self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("quad image"),
@@ -366,13 +425,7 @@ impl Renderer {
                     ),
                 }],
             }),
-        };
-        eprintln!(
-            "superslide: uploaded {width} × {height} ({levels} mip levels, {} MB) in {} ms",
-            texture_bytes(size) >> 20,
-            start.elapsed().as_millis()
-        );
-        image
+        }
     }
 
     /// A minimised window reports 0 × 0, which the surface cannot take; drawing is skipped until
@@ -553,6 +606,32 @@ fn create_pipeline(
         multiview_mask: None,
         cache: None,
     })
+}
+
+/// Records the mip passes in order, so each level samples the one just rendered above it.
+fn encode_mips(
+    encoder: &mut wgpu::CommandEncoder,
+    pipeline: &wgpu::RenderPipeline,
+    passes: &[MipPass],
+) {
+    for mip in passes {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("mip"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &mip.target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &mip.source, &[]);
+        pass.draw(0..3, 0..1);
+    }
 }
 
 /// Halving down to 1 × 1 on the longer side: `floor(log2(max(w, h))) + 1`.

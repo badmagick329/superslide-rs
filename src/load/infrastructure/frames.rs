@@ -26,10 +26,6 @@ pub struct Frame {
     pub pixels: Vec<u8>,
     /// How long the file asks for this frame to stay up, as stored; a still WebP's is zero.
     /// Playback shows it for `animation::shown_for` of this.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by playback, which the app starts in SSR-37")
-    )]
     pub delay: Duration,
 }
 

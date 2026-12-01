@@ -27,6 +27,8 @@ pub struct Playback {
     clock: FrameClock,
     /// Position in the loop, from 0, of the frame last taken.
     index: Option<usize>,
+    /// When playback paused, while it is paused.
+    paused_at: Option<Instant>,
 }
 
 struct Shared {
@@ -83,21 +85,26 @@ impl Playback {
             shared,
             clock: FrameClock::starting(Instant::now()),
             index: None,
+            paused_at: None,
         }
     }
 
     /// When the next frame is due, which may be past; `None` while no frame has arrived, and a
     /// wake follows when one does. Never `None` for long unless playback has nothing more to show:
-    /// a one-frame animation, or a file that would not read again.
+    /// a one-frame animation, or a file that would not read again. Always `None` while paused.
     pub fn next_due(&self) -> Option<Instant> {
+        if self.paused_at.is_some() {
+            return None;
+        }
         let waiting = !self.shared.lock().queue.is_empty();
         waiting.then(|| self.clock.due())
     }
 
     /// The next frame, if it has arrived and is due by `now`; it then counts as shown at `now`.
     /// Pixels and delay are the file's; the delay is already applied to [`Playback::next_due`].
+    /// Nothing while paused.
     pub fn take_due(&mut self, now: Instant) -> Option<Arc<Frame>> {
-        if now < self.clock.due() {
+        if self.paused_at.is_some() || now < self.clock.due() {
             return None;
         }
         let queued = self.shared.lock().queue.pop_front()?;
@@ -115,6 +122,21 @@ impl Playback {
     /// Frames in a loop, known once the playback thread has decoded the whole first loop.
     pub fn count(&self) -> Option<usize> {
         self.shared.lock().count
+    }
+
+    /// Stops handing out frames from `now`, for a minimised window. The thread fills the queue
+    /// and then waits on it, so a paused animation costs no CPU. Pausing twice keeps the first
+    /// time.
+    pub fn pause(&mut self, now: Instant) {
+        self.paused_at.get_or_insert(now);
+    }
+
+    /// Plays on from the frame paused at, which keeps whatever was left of its time: the timeline
+    /// moves by the pause's length, so nothing is overdue and no frames burst.
+    pub fn resume(&mut self, now: Instant) {
+        if let Some(paused_at) = self.paused_at.take() {
+            self.clock.delay(now.saturating_duration_since(paused_at));
+        }
     }
 }
 
@@ -378,6 +400,32 @@ mod tests {
         );
         assert_eq!(played.playback.index(), Some(0));
         assert!(played.playback.take_due(due).is_some());
+        assert_eq!(played.playback.index(), Some(1));
+    }
+
+    #[test]
+    fn a_paused_playback_resumes_on_its_frame_with_the_rest_of_its_time() {
+        let mut played = play(&gif(), false);
+        played.next();
+        let due = loop {
+            if let Some(due) = played.playback.next_due() {
+                break due;
+            }
+            played.wakes.recv_timeout(Duration::from_secs(10)).unwrap();
+        };
+        let second = Duration::from_secs(1);
+        // Paused 5 ms before the second frame was due.
+        let paused = due - Duration::from_millis(5);
+        played.playback.pause(paused);
+        assert_eq!(played.playback.next_due(), None);
+        assert!(played.playback.take_due(due + 10 * second).is_none());
+        assert_eq!(played.playback.index(), Some(0));
+
+        played.playback.resume(paused + second);
+        assert_eq!(played.playback.next_due(), Some(due + second));
+        let early = due + second - Duration::from_millis(1);
+        assert!(played.playback.take_due(early).is_none());
+        assert!(played.playback.take_due(due + second).is_some());
         assert_eq!(played.playback.index(), Some(1));
     }
 

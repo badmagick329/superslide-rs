@@ -15,7 +15,7 @@ The project's ubiquitous language, one row per concept; the index's *Language* s
 | Fit | The zoom level at which the whole image fits the window; every image opens at fit. | | |
 | Group by subfolder | Ordering that keeps each subfolder's images together, sorted by the sort mode within each group; Ctrl+Left/Right (Vim: gg / G) jumps between groups. | | `Order::grouped`, `ImageList::jump_group` |
 | Help overlay | The panel ? opens over the image, listing every binding, scrollable and filterable with /. While open it takes all input. | cheat sheet, shortcuts screen | `help` slice; rows are the keymap's `BINDINGS` |
-| Image | A JPG, PNG, TGA, BMP, GIF or WebP file the viewer can show; an animation shows its first frame. | photo, slide, picture | |
+| Image | A JPG, PNG, TGA, BMP, GIF or WebP file the viewer can show; an animation plays. | photo, slide, picture | |
 | Image list | The ordered images from the last open, without skipped folders, after the sort mode and grouping are applied. | playlist | `ImageList`; its order is `Order` |
 | Info overlay | Text in the bottom-left corner describing the image on screen; I cycles it through hidden, file name only and full details. | | `info_overlay` slice; its mode is `InfoOverlay`, kept in `Preferences` |
 | Keymap | The set of key bindings in use, a preference: classic (the original's keys, the default) or Vim. Mouse bindings are the same in both. | key scheme, shortcuts, Vim mode | `prefs::domain::Keymap`; run by `shell::keymap::Keys` |
@@ -24,7 +24,8 @@ The project's ubiquitous language, one row per concept; the index's *Language* s
 | Notice | A short text shown over the image that fades after a few seconds, for errors, progress and confirmations. | toast, popup | |
 | Pan | Moving a zoomed image within the window by drag or arrow keys. | scroll | |
 | Pending keys | A count or the first key of a two-key Vim binding, shown in the bottom-right corner until the binding completes or Esc clears it. | | `Keys::pending` |
-| Playback | Showing an animation's frames in turn, each for its delay, looping forever, while it is the current image; its frames are decoded on a playback thread of their own. | | `load::infrastructure::playback::Playback`; its rules are `load::domain::animation` |
+| Playback | Showing an animation's frames in turn, each for its delay, looping forever, while it is on screen, paused while the window is minimised; its frames are decoded on a playback thread of their own. | | `load::infrastructure::playback::Playback`; its rules are `load::domain::animation`; the app's side is `Playing` in `shell::app` |
+| Playback texture | The one GPU texture, the canvas size, that an animation's frames from the second on are written into while it plays; the preload cache keeps only the first frame. | | `render::FrameTexture`, written by `Renderer::write_frame` |
 | Preferences | The owner's persisted options, kept in `superslide-prefs.toml` beside the executable, and the screen opened with P (Vim: `:`) that edits them. | settings, config, options | `prefs` slice; the options are `Preferences`, the file `TomlFile<Preferences>`, the open screen `Screen` |
 | Preload cache | Decoded images held on the GPU under a memory budget so navigation shows them without waiting. | | `PreloadCache` |
 | Preload window | The images the preload cache wants: the current image, 3 ahead and 1 behind in the direction of travel. | | `preload_window` |

@@ -33,6 +33,7 @@ use crate::info_overlay::infrastructure::local_time;
 use crate::info_overlay::presentation as info_overlay;
 use crate::load::domain::preload::{PreloadCache, preload_window};
 use crate::load::domain::{DecodeError, Decoded};
+use crate::load::infrastructure::playback::Playback;
 use crate::load::infrastructure::workers::Workers;
 use crate::load::infrastructure::{decode, shrink_to_fit};
 use crate::load::presentation::error_card;
@@ -44,7 +45,7 @@ use crate::prefs::infrastructure::TomlFile;
 use crate::prefs::presentation as preferences;
 use crate::shell::command::Command;
 use crate::shell::keymap::{self, HelpKey, Keys};
-use crate::shell::render::{self, ImageTexture, Renderer, UiFrame};
+use crate::shell::render::{self, FrameTexture, ImageTexture, Renderer, UiFrame};
 use crate::view::domain::{MagnificationFilter, View};
 use crate::welcome::presentation as welcome;
 
@@ -65,6 +66,9 @@ pub enum AppEvent {
     },
     /// The clipboard thread finished a copy or a paste.
     Clipboard(Done),
+    /// A playback thread queued a frame while none was waiting, so the main thread had no due
+    /// time to sleep until. It may come from a playback already stopped; it only wakes the loop.
+    FrameArrived,
 }
 
 /// Key of the notice that shows scan progress, then its result.
@@ -96,8 +100,63 @@ struct Cached {
     original_size: [u32; 2],
     orientation: Orientation,
     /// The texture is then the first frame; playback starts from it when this image is shown.
-    #[expect(dead_code, reason = "playback (SSR-37) reads it")]
     animated: bool,
+}
+
+/// An animation's playback while it is on screen. Replacing the `Showing` that holds it drops
+/// it, which stops the playback thread and frees the playback texture; showing the animation
+/// again starts a new one from frame 1.
+struct Playing {
+    playback: Playback,
+    /// Holds frames from the second on; `None` until then, while the cache's first-frame
+    /// texture shows. The cache's texture is never written, so it still shows frame 1 when the
+    /// animation is shown again.
+    texture: Option<FrameTexture>,
+    /// Frame 1 has been taken. It is already on screen from the cache, so it is taken only to
+    /// start the timeline from its delay, never written.
+    started: bool,
+    /// For the per-frame log.
+    since: Instant,
+}
+
+impl Playing {
+    fn start(path: PathBuf, max_dim: u32, proxy: EventLoopProxy<AppEvent>, now: Instant) -> Self {
+        let playback = Playback::spawn(path, max_dim, move || {
+            // Fails only once the event loop has exited, when nobody wants the frame.
+            let _ = proxy.send_event(AppEvent::FrameArrived);
+        });
+        Self {
+            playback,
+            texture: None,
+            started: false,
+            since: now,
+        }
+    }
+
+    /// The texture the quad draws: the frame last written, or until the second frame, the
+    /// cache's first frame.
+    fn texture<'a>(&'a self, first_frame: &'a ImageTexture) -> &'a ImageTexture {
+        self.texture
+            .as_ref()
+            .map_or(first_frame, FrameTexture::image)
+    }
+
+    /// Which frame is on screen, for the info overlay.
+    fn position(&self) -> FramePosition {
+        FramePosition {
+            index: self.playback.index().unwrap_or(0),
+            count: self.playback.count(),
+        }
+    }
+}
+
+/// The frame of the animation on screen.
+#[derive(Clone, Copy)]
+struct FramePosition {
+    /// From 0.
+    index: usize,
+    /// Frames per loop, once the first loop has been decoded.
+    count: Option<usize>,
 }
 
 /// What is on screen. It changes only once the current image is ready, so an image change never
@@ -107,9 +166,13 @@ enum Showing {
         /// `None` for the stand-in `SUPERSLIDE_STAND_IN` puts up at startup, and for the
         /// clipboard image.
         path: Option<PathBuf>,
+        /// For an animation, its first frame.
         texture: Rc<ImageTexture>,
         original_size: [u32; 2],
+        /// Every frame has the canvas size, so one view holds across frames.
         view: View,
+        /// Set while the image is an animation.
+        playing: Option<Playing>,
     },
     Error {
         path: PathBuf,
@@ -156,6 +219,10 @@ struct Shown {
     window: Arc<Window>,
     /// The last non-zero inner size: a minimised window reports 0 × 0, which no view can fit.
     window_size: [u32; 2],
+    /// Playback pauses meanwhile, so a minimised window uses no CPU.
+    minimised: bool,
+    /// For playback threads' wake-ups.
+    proxy: EventLoopProxy<AppEvent>,
     renderer: Renderer,
     preferences: Preferences,
     /// `None` only when the executable's own path is unknown; nothing is saved then.
@@ -386,6 +453,7 @@ impl ApplicationHandler<AppEvent> for App {
                     texture,
                     original_size: image_size,
                     view,
+                    playing: None,
                 }
             }
             None => Showing::Nothing,
@@ -429,8 +497,10 @@ impl ApplicationHandler<AppEvent> for App {
             Some(renderer.max_texture_dimension as usize),
         );
         self.shown = Some(Shown {
+            minimised: window.is_minimized() == Some(true),
             window,
             window_size,
+            proxy: self.proxy.clone(),
             renderer,
             preferences,
             prefs_file,
@@ -522,6 +592,8 @@ impl ApplicationHandler<AppEvent> for App {
                     shown.clipboard_done(done);
                 }
             }
+            // `about_to_wait` runs next and takes the frame if it is due.
+            AppEvent::FrameArrived => {}
         }
     }
 
@@ -551,6 +623,11 @@ impl ApplicationHandler<AppEvent> for App {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
                 shown.renderer.resize(size.width, size.height);
+                // winit's `Occluded` is unsupported on Windows; minimising sends a resize to
+                // 0 × 0 instead, and restoring a resize back.
+                let minimised = (size.width == 0 || size.height == 0)
+                    && shown.window.is_minimized() == Some(true);
+                shown.set_minimised(minimised, Instant::now());
                 // A minimised window is 0 × 0; views keep the last real size.
                 if size.width > 0 && size.height > 0 {
                     shown.window_size = [size.width, size.height];
@@ -622,10 +699,12 @@ impl ApplicationHandler<AppEvent> for App {
         }
     }
 
-    /// Opens a burst of drops and saves a changed session. Sleeps until a notice starts fading,
-    /// `Loading…` is due, a held key may advance, the slideshow interval ends, egui asks for a
-    /// frame or a changed session may be saved; redraws every frame while a notice fades. A slideshow waiting on a decode needs no wake-up: the decode result
-    /// is an event, and this runs again after it.
+    /// Opens a burst of drops, saves a changed session and writes an animation's frame when it
+    /// is due. Sleeps until a notice starts fading, `Loading…` is due, a held key may advance,
+    /// the slideshow interval ends, an animation's next frame is due, egui asks for a frame or a
+    /// changed session may be saved; redraws every frame while a notice fades. A slideshow
+    /// waiting on a decode needs no wake-up: the decode result is an event, and this runs again
+    /// after it. Nor does a frame not yet decoded: the playback thread's wake-up is an event too.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if !self.dropped.is_empty() {
             let paths = std::mem::take(&mut self.dropped);
@@ -654,7 +733,9 @@ impl ApplicationHandler<AppEvent> for App {
             .as_ref()
             .filter(|waiting| !waiting.noticed)
             .map(|waiting| waiting.since + LOADING_DELAY);
+        let frame_at = shown.play(now);
         let next = [
+            frame_at,
             shown.notices.next_change(now),
             shown.egui_repaint_at,
             loading_at,
@@ -1120,6 +1201,15 @@ impl Shown {
                     self.turns.get(path).copied().unwrap_or(0),
                     self.window_size,
                 ),
+                playing: cached.animated.then(|| {
+                    let max_dim = self.renderer.max_texture_dimension;
+                    let mut playing =
+                        Playing::start(path.clone(), max_dim, self.proxy.clone(), now);
+                    if self.minimised {
+                        playing.playback.pause(now);
+                    }
+                    playing
+                }),
             },
             Some(Err(error)) => Showing::Error {
                 path: path.clone(),
@@ -1134,6 +1224,80 @@ impl Shown {
         self.waiting = None;
         self.notices.dismiss(LOADING_NOTICE);
         self.window.request_redraw();
+    }
+
+    /// Takes the animation on screen's next frame if it is due and writes it to the playback
+    /// texture; returns when the frame after is due. `None` with no animation on screen, while
+    /// paused, or while the next frame is still decoding, when its wake-up comes as an event.
+    fn play(&mut self, now: Instant) -> Option<Instant> {
+        let Showing::Image {
+            playing: Some(playing),
+            ..
+        } = &mut self.showing
+        else {
+            return None;
+        };
+        let mut wrote = None;
+        if let Some(frame) = playing.playback.take_due(now) {
+            if playing.started {
+                let texture = playing
+                    .texture
+                    .get_or_insert_with(|| self.renderer.frame_texture(frame.size));
+                let start = Instant::now();
+                self.renderer.write_frame(texture, &frame.pixels);
+                let written = Instant::now();
+                wrote = Some((written - playing.since, written - start));
+            }
+            playing.started = true;
+        }
+        let next = playing.playback.next_due();
+        let Some((at, took)) = wrote else {
+            return next;
+        };
+        self.window.request_redraw();
+        // Debug builds show stderr: this is how playback's rate and the main thread's cost per
+        // frame are measured.
+        if let Some(position) = self.frame_position() {
+            let of = position.count.map(|count| format!(" of {count}"));
+            eprintln!(
+                "superslide: frame {}{} written at {:.1} ms in {:.2} ms",
+                position.index + 1,
+                of.unwrap_or_default(),
+                at.as_secs_f64() * 1000.0,
+                took.as_secs_f64() * 1000.0,
+            );
+        }
+        next
+    }
+
+    /// Pauses playback while the window is minimised and resumes it, on the frame it stopped
+    /// at, once it is not.
+    fn set_minimised(&mut self, minimised: bool, now: Instant) {
+        if self.minimised == minimised {
+            return;
+        }
+        self.minimised = minimised;
+        if let Showing::Image {
+            playing: Some(playing),
+            ..
+        } = &mut self.showing
+        {
+            match minimised {
+                true => playing.playback.pause(now),
+                false => playing.playback.resume(now),
+            }
+        }
+    }
+
+    /// The frame on screen while an animation plays; the info overlay's frame line reads it.
+    fn frame_position(&self) -> Option<FramePosition> {
+        match &self.showing {
+            Showing::Image {
+                playing: Some(playing),
+                ..
+            } => Some(playing.position()),
+            _ => None,
+        }
     }
 
     /// Uploads a decoded image if the cache will keep it; its CPU pixels are freed either way.
@@ -1461,6 +1625,7 @@ impl Shown {
             view: View::new(texture.size(), Orientation::Normal, 0, self.window_size),
             texture,
             original_size: decoded.original_size,
+            playing: None,
         };
         self.pasted = true;
         // Covers any image still loading; leaving the clipboard image starts the wait afresh.
@@ -1482,6 +1647,7 @@ impl Shown {
                 texture,
                 original_size,
                 view,
+                ..
             } => {
                 let pixels = Pixels {
                     original: *original_size,
@@ -1607,7 +1773,18 @@ impl Shown {
             pixels_per_point: output.pixels_per_point,
         };
         let image = match &self.showing {
-            Showing::Image { texture, view, .. } => Some((&**texture, view.transform())),
+            Showing::Image {
+                texture,
+                view,
+                playing,
+                ..
+            } => {
+                let texture = match playing {
+                    Some(playing) => playing.texture(texture),
+                    None => texture,
+                };
+                Some((texture, view.transform()))
+            }
             Showing::Error { .. } | Showing::Nothing => None,
         };
         self.renderer.draw(image, ui);

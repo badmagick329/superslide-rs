@@ -56,6 +56,13 @@ impl FrameClock {
         self.due = due + shown_for;
         self.due
     }
+
+    /// Moves the timeline `by` later, for a pause of that long: the frame on screen when playback
+    /// paused gets the rest of its time once it resumes, rather than the next frame showing at
+    /// once.
+    pub fn delay(&mut self, by: Duration) {
+        self.due += by;
+    }
 }
 
 /// The first loop's frames, kept while their total is at most the cap. Once the next frame would
@@ -154,6 +161,18 @@ mod tests {
         // The next frame keeps the new timeline, so nothing is overdue on arrival.
         let shown = due + 5 * MS;
         assert_eq!(clock.shown(shown, 20 * MS), arrived + 40 * MS);
+    }
+
+    #[test]
+    fn a_pause_moves_the_timeline_by_its_length() {
+        let start = Instant::now();
+        let mut clock = FrameClock::starting(start);
+        let due = clock.shown(start, 20 * MS);
+        // Paused 5 ms into the frame for a second: it still has 15 ms to go afterwards.
+        clock.delay(1000 * MS);
+        assert_eq!(clock.due(), due + 1000 * MS);
+        // Taken when due, the frame after keeps the moved timeline.
+        assert_eq!(clock.shown(clock.due(), 20 * MS), start + 1040 * MS,);
     }
 
     #[test]
