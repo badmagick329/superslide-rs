@@ -9,7 +9,7 @@ SuperSlide-RS is a Rust rebuild of Ryan Geiss's SuperSlide (2008–2009), a smal
 ## Working rules for agents
 
 - Record project facts, decisions and the owner's preferences in this collection rather than in agent memory, so the owner can read and edit them.
-- The original's behaviour is reference, not spec: [the v1 scope decision](decisions/2026-10-10-v1-scope.md) decides what gets built. When a feature is in neither, ask before building it.
+- The original's behaviour is reference, not spec: [the v1 scope decision](decisions/2026-10-10-v1-scope.md), as later decisions amend it, decides what gets built. When a feature is in neither, ask before building it.
 
 ## Where to look
 
@@ -20,6 +20,7 @@ SuperSlide-RS is a Rust rebuild of Ryan Geiss's SuperSlide (2008–2009), a smal
 | [context/keymap.md](context/keymap.md) | Every key and mouse binding, classic and Vim; the `keymap` module implements both, and a test checks each table against its keymap's `BINDINGS`. Update with any binding change. |
 | [context/releasing.md](context/releasing.md) | Cutting a release: tag, workflow, how commit messages become release notes. Update when the release workflow or `cliff.toml` changes. |
 | [decisions/2026-10-10-v1-scope.md](decisions/2026-10-10-v1-scope.md) | What v1 keeps and cuts from the original, and why. Supersede with a new ADR when scope changes. |
+| [decisions/2026-12-01-gif-and-webp.md](decisions/2026-12-01-gif-and-webp.md) | Proposed: GIF and WebP, animations streamed frame by frame on a playback thread with one GPU texture, short loops kept in RAM. Supersede when animation handling changes. |
 | [decisions/2026-10-10-rendering-stack.md](decisions/2026-10-10-rendering-stack.md) | Window, GPU, decoding and UI crates, and why the GPU stays without transitions. Supersede when a core crate is replaced. |
 | [decisions/2026-10-11-vim-keymap.md](decisions/2026-10-11-vim-keymap.md) | Why the Vim keymap's keys are what they are: j / k page, gg / G jump groups, Esc never quits. Supersede when the Vim keymap's design changes. |
 | [decisions/2026-10-11-marks.md](decisions/2026-10-11-marks.md) | Why marks are on m, move moved to x, and a marked y copies files, not pixels. Supersede when marks' design changes. |
